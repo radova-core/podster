@@ -1,0 +1,49 @@
+server {
+    listen 8080 default_server;
+    server_name localhost;
+    root /var/www/html;
+    index index.php index.html;
+
+    client_max_body_size 512M;
+    server_tokens off;
+
+    # Security Headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # Block PHP execution in uploads, hidden files, and xmlrpc
+    location ~* /(?:uploads|files)/.*\.php$ {
+        deny all;
+    }
+    location ~ /\. {
+        deny all;
+    }
+    location = /xmlrpc.php {
+        deny all;
+    }
+
+    # Redirect /wp-admin to /wp-admin/
+    location = /wp-admin {
+        return 301 $scheme://$http_host/wp-admin/;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.php?$args;
+    }
+
+    location ~ \.php$ {
+        include fastcgi_params;
+        fastcgi_pass wordpress:9000;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_read_timeout 300;
+    }
+
+    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff2)$ {
+        expires 30d;
+        add_header Cache-Control "public, no-transform";
+        log_not_found off;
+    }
+}
