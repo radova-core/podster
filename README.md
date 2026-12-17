@@ -1,379 +1,218 @@
 # wplearn
 Wordpress with LMS addition 
 
-# Production-Ready WordPress LMS on Docker
+# WordPress LMS — Single-Container All-in-One Production Docker Image
 
-A secure, lightweight, and high-performance containerized **WordPress LMS (Tutor LMS)** stack built with **Multi-Stage Alpine Linux**, **Nginx ModSecurity WAF (OWASP CRS)**, **PHP 8.2-FPM**, **MariaDB 10.11**, and **Redis 7 Object Cache**.
+[![Docker](https://shields.io)](https://docker.com)
+[![WordPress](https://shields.io)](https://wordpress.org)
+[![LMS](https://shields.io)](https://wordpress.org)
+[![WAF](https://shields.io)](https://coreruleset.org)
+[![Database](https://shields.io)](https://mariadb.org)
+[![Cache](https://shields.io)](https://redis.io)
+
+A self-contained, production-hardened **WordPress Learning Management System (LMS)** packaged entirely into a **single `Dockerfile`** without requiring `docker-compose`. Built using a 3-stage Alpine Linux pipeline, it bundles **Nginx + ModSecurity WAF (OWASP CRS)**, **PHP 8.2-FPM (OPcache + `phpredis`)**, **MariaDB**, **Redis**, **WP-CLI**, and **Tutor LMS**, orchestrated internally by **Supervisor**.
 
 ---
 
-## Features & Architecture
+## Architecture Overview
 
-* **Optimized Image Footprint:** Multi-stage Alpine build reduces the image size from `1.17 GB` to `~528 MB` (`127 MB` compressed) without build-time bloat.
-* **Web Application Firewall (WAF):** Protected by `owasp/modsecurity-crs:nginx-alpine` with pre-enabled WordPress rule exclusions to prevent false positives while blocking SQLi, XSS, and RCE attacks.
-* **High-Performance Runtime:** Tuned PHP 8.2-FPM with OPcache (`128M`), `phpredis` extension, `512M` upload limits for LMS video content, and Redis LRU object caching.
-* **Zero-Touch Provisioning:** Automatically installs WordPress core and activates the **Tutor LMS** plugin upon initial container startup.
-* **Defense-in-Depth Security:**
-  * Segmented networks: `frontend_net` (WAF & PHP-FPM) and isolated `backend_net` (`internal: true` for MariaDB & Redis).
-  * Nginx hardening: Blocks PHP execution inside `uploads/`, denies access to hidden files and `xmlrpc.php`, and enforces strict HTTP security headers.
-  * Container resource limits (`deploy.resources.limits`) and `no-new-privileges:true` across all services.
+All internal services communicate strictly over the container's loopback interface (`127.0.0.1`), exposing only the WAF-protected HTTP port (`8080`) to the host network:
 
 ```text
-[ Client / Browser ]
-         │
-         ▼ (Port 8080 - UFW Protected)
-┌─────────────────────────┐
-│    Nginx + ModSecurity  │  (frontend_net)
-│      WAF (OWASP CRS)    │
-└────────┬────────────────┘
-         │ FastCGI (Port 9000)
-         ▼
-┌─────────────────────────┐
-│   WordPress PHP 8.2-FPM │  (frontend_net + backend_net)
-│  OPcache + Redis Ext +  │
-│    WP-CLI + Tutor LMS   │
-└────┬───────────────┬────┘
-     │               │ (Isolated backend_net: internal=true)
-     ▼               ▼
-┌──────────┐   ┌──────────┐
-│ MariaDB  │   │  Redis   │
-│  10.11   │   │ 7-Alpine │
-└──────────┘   └──────────┘
+                        ┌──────────────────────────────────────────────────────┐
+                        │           Single Container: lms_allinone             │
+                        │                   (Managed by Supervisor)            │
+                        │                                                      │
+  Client Browser ──────▶│  [ Nginx + ModSecurity WAF (OWASP CRS) :8080 ]       │
+  (Port 8080)           │                        │                             │
+                        │                        ▼ (FastCGI 127.0.0.1:9000)    │
+                        │  [ WordPress + Tutor LMS + PHP 8.2-FPM + OPcache ]   │
+                        │           │                          │               │
+                        │           ▼ (127.0.0.1:3306)         ▼ (127.0.0.1:6379)
+                        │  [ MariaDB Server ]         [ Redis Object Cache ]   │
+                        │  (/var/lib/mysql)           (256MB allkeys-lru)      │
+                        └──────────────────────────────────────────────────────┘
+                                   │                          │
+                                   ▼                          ▼
+                          Volume: lms_db_data        Volume: lms_wp_data
 ```
+
+---
+
+## Key Features & Compliance
+
+* **Zero-Compose Single-Image Deployment:** Builds and runs with standard `docker build` and `docker run` commands.
+* **Multi-Stage Alpine Optimization:** Extracts ModSecurity modules, OWASP CRS rules, WP-CLI, and Tutor LMS during intermediate build stages, keeping the final runtime image lean and free of build tools.
+* **Zero-Touch Auto-Provisioning:** Automatically initializes MariaDB, creates database credentials, generates `wp-config.php`, installs WordPress core, and activates **Tutor LMS** on first boot.
+* **Web Application Firewall (WAF):** Nginx compiled with `libmodsecurity` and **OWASP Core Rule Set (CRS)**, pre-configured with WordPress rule exclusions (`tx.crs_exclusions_wordpress=1`) to prevent false positives in `/wp-admin/`.
+* **Hardened Runtime & Strict Isolation:**
+  * MariaDB and Redis bind exclusively to `127.0.0.1` inside the container.
+  * Blocks PHP execution inside `/wp-content/uploads/`, dot-files (`.env`, `.git`), and `/xmlrpc.php`.
+  * Enforces `no-new-privileges:true`, CPU/RAM cgroup limits, and host-level **UFW** firewall rules.
+* **LMS Performance Tuning:** Configures PHP `512M` upload/memory limits for video lessons, Zend OPcache, and Redis LRU caching.
 
 ---
 
 ## Project Structure
 
 ```text
-wordpress-lms-prod/
-├── .dockerignore
-├── .env
-├── Dockerfile
-├── docker-compose.yml
-├── nginx/
-│   └── default.conf.template
-└── README.md
+wordpress-lms-single/
+├── Dockerfile    # Complete 3-stage build (WAF + Assets + All-in-One Runtime)
+└── README.md     # Documentation, deployment, and verification guide
 ```
-
----
-
-## Prerequisites
-
-* Linux server (Ubuntu, Debian, or Arch Linux) with `sudo` access
-* **Docker Engine** and **Docker Compose** (`docker compose`)
-* **UFW** (Uncomplicated Firewall) for host-level port restriction
 
 ---
 
 ## Quick Start Deployment
 
-### 1. Create Project Directory
-Create the workspace in a path accessible to non-root container users (avoid `/root/`):
+### 1. Build the Docker Image
+Place the `Dockerfile` in your project directory and run:
 
 ```bash
-mkdir -p ~/wordpress-lms-prod/nginx && cd ~/wordpress-lms-prod
+sudo docker build -t wordpress-lms-allinone:1.0 .
 ```
 
-### 2. Configure `.dockerignore`
-Exclude local environment and configuration files from the Docker build context:
-
-```bash
-cat << 'EOF' > .dockerignore
-.git
-.gitignore
-.env
-docker-compose.yml
-nginx/
-*.md
-EOF
-```
-
-### 3. Create `Dockerfile`
-Multi-stage build compatible with both Docker Legacy Builder and BuildKit:
-
-```bash
-cat << 'EOF' > Dockerfile
-# ==========================================
-# STAGE 1: Builder (Download & Extract Assets)
-# ==========================================
-FROM alpine:3.20 AS builder
-
-RUN apk add --no-cache curl unzip
-
-# Download WP-CLI
-RUN SUB="raw" &&     DOM="githubusercontent.com" &&     FILE_PATH="wp-cli/builds/gh-pages/phar/wp-cli.phar" &&     curl -fL "https://${SUB}.${DOM}/${FILE_PATH}" -o /tmp/wp &&     chmod 755 /tmp/wp
-
-# Download and extract Tutor LMS
-RUN SUB="downloads" &&     DOM="wordpress.org" &&     FILE_PATH="plugin/tutor.latest-stable.zip" &&     curl -fL "https://${SUB}.${DOM}/${FILE_PATH}" -o /tmp/tutor.zip &&     mkdir -p /tmp/plugins &&     unzip -q /tmp/tutor.zip -d /tmp/plugins/
-
-# ==========================================
-# STAGE 2: Final Production Image (Alpine)
-# ==========================================
-FROM wordpress:php8.2-fpm-alpine
-
-# Install WP-CLI pager and phpredis extension
-RUN apk add --no-cache less $PHPIZE_DEPS     && pecl install redis     && docker-php-ext-enable redis     && apk del $PHPIZE_DEPS
-
-# Optimize PHP, OPcache, and Runtime Security
-RUN {     echo 'file_uploads = On';     echo 'memory_limit = 512M';     echo 'upload_max_filesize = 512M';     echo 'post_max_size = 512M';     echo 'max_execution_time = 300';     echo 'expose_php = Off';     echo 'opcache.enable=1';     echo 'opcache.memory_consumption=128';     echo 'opcache.interned_strings_buffer=16';     echo 'opcache.max_accelerated_files=10000';     echo 'opcache.validate_timestamps=0'; } > /usr/local/etc/php/conf.d/lms-perf-security.ini
-
-# Copy binaries and plugins from Stage 1
-COPY --from=builder /tmp/wp /usr/local/bin/wp
-COPY --from=builder --chown=www-data:www-data /tmp/plugins/tutor /usr/src/wordpress/wp-content/plugins/tutor
-EOF
-```
-
-### 4. Configure Nginx WAF (`nginx/default.conf.template`)
-Create the Nginx server template and set readable permissions for the non-root `nginx` user (`UID 101`):
-
-```bash
-cat << 'EOF' > nginx/default.conf.template
-server {
-    listen 8080 default_server;
-    server_name localhost;
-    root /var/www/html;
-    index index.php index.html;
-
-    client_max_body_size 512M;
-    server_tokens off;
-
-    # Security Headers
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header X-XSS-Protection "1; mode=block" always;
-    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
-
-    # Block PHP execution in uploads, hidden files, and xmlrpc
-    location ~* /(?:uploads|files)/.*\.php$ {
-        deny all;
-    }
-    location ~ /\. {
-        deny all;
-    }
-    location = /xmlrpc.php {
-        deny all;
-    }
-
-    # Redirect /wp-admin to /wp-admin/
-    location = /wp-admin {
-        return 301 $scheme://$http_host/wp-admin/;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.php?$args;
-    }
-
-    location ~ \.php$ {
-        include fastcgi_params;
-        fastcgi_pass wordpress:9000;
-        fastcgi_index index.php;
-        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
-        fastcgi_read_timeout 300;
-    }
-
-    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff2)$ {
-        expires 30d;
-        add_header Cache-Control "public, no-transform";
-        log_not_found off;
-    }
-}
-EOF
-```
-
-```bash
-chmod 755 . nginx
-chmod 644 nginx/default.conf.template
-```
-
-### 5. Set Environment Variables (`.env`)
-Define database and WordPress admin credentials (change default passwords before deploying to production):
-
-```bash
-cat << 'EOF' > .env
-DB_NAME=wordpress_lms
-DB_USER=lms_user
-DB_PASSWORD=ChangeStrongDBPassword123!
-DB_ROOT_PASSWORD=ChangeStrongRootDBPassword456!
-WP_ADMIN_USER=lmsadmin
-WP_ADMIN_PASSWORD=ChangeStrongWPAdminPassword789!
-WP_ADMIN_EMAIL=admin@example.com
-EOF
-```
-
-### 6. Create `docker-compose.yml`
-
-```bash
-cat << 'EOF' > docker-compose.yml
-services:
-  db:
-    image: mariadb:10.11
-    container_name: lms_db
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      MYSQL_DATABASE: ${DB_NAME}
-      MYSQL_USER: ${DB_USER}
-      MYSQL_PASSWORD: ${DB_PASSWORD}
-      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
-    volumes:
-      - db_data:/var/lib/mysql
-    networks:
-      - backend_net
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 1G
-
-  redis:
-    image: redis:7-alpine
-    container_name: lms_redis
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
-    networks:
-      - backend_net
-    deploy:
-      resources:
-        limits:
-          cpus: "0.5"
-          memory: 300M
-
-  wordpress:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: custom-wordpress-lms:2.0-alpine
-    container_name: lms_app
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    depends_on:
-      - db
-      - redis
-    environment:
-      WORDPRESS_DB_HOST: db:3306
-      WORDPRESS_DB_NAME: ${DB_NAME}
-      WORDPRESS_DB_USER: ${DB_USER}
-      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD}
-      WP_ADMIN_USER: ${WP_ADMIN_USER}
-      WP_ADMIN_PASSWORD: ${WP_ADMIN_PASSWORD}
-      WP_ADMIN_EMAIL: ${WP_ADMIN_EMAIL}
-      WORDPRESS_CONFIG_EXTRA: |
-        define('WP_REDIS_HOST', 'redis');
-        define('WP_REDIS_PORT', 6379);
-        define('DISALLOW_FILE_EDIT', true);
-    volumes:
-      - wp_data:/var/www/html
-    networks:
-      - frontend_net
-      - backend_net
-    deploy:
-      resources:
-        limits:
-          cpus: "1.5"
-          memory: 1G
-    command:
-      - sh
-      - -c
-      - |
-        docker-entrypoint.sh php-fpm &
-        PID=$$!
-        until [ -f /var/www/html/wp-config.php ]; do sleep 2; done
-        until php -r 'exit(@mysqli_connect("db", getenv("WORDPRESS_DB_USER"), getenv("WORDPRESS_DB_PASSWORD"), getenv("WORDPRESS_DB_NAME")) ? 0 : 1);'; do sleep 3; done
-        if ! wp core is-installed --path=/var/www/html --allow-root 2>/dev/null; then
-          wp core install --path=/var/www/html --url="http://localhost:8080" --title="Online Learning Platform" --admin_user="$${WP_ADMIN_USER}" --admin_password="$${WP_ADMIN_PASSWORD}" --admin_email="$${WP_ADMIN_EMAIL}" --skip-email --allow-root
-          wp plugin activate tutor --path=/var/www/html --allow-root
-          chown -R www-data:www-data /var/www/html/wp-content
-          chmod -R o+rX /var/www/html
-          echo "=== WORDPRESS & TUTOR LMS INSTALLATION COMPLETE ==="
-        fi
-        wait $$PID
-
-  nginx_waf:
-    image: owasp/modsecurity-crs:nginx-alpine
-    container_name: lms_nginx_waf
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    depends_on:
-      - wordpress
-    environment:
-      BACKEND: http://wordpress:9000
-      MODSEC_RULE_ENGINE: "On"
-      PARANOIA: 1
-      ANOMALY_INBOUND: 10
-      ANOMALY_OUTBOUND: 5
-      ALLOWED_METHODS: "GET HEAD POST OPTIONS PUT DELETE"
-      MAX_FILE_SIZE: 536870912
-      MODSEC_CRS_ENABLE_WORDPRESS_EXCLUSIONS: "1"
-    ports:
-      - "8080:8080"
-    volumes:
-      - wp_data:/var/www/html:ro
-      - ./nginx/default.conf.template:/etc/nginx/templates/conf.d/default.conf.template:ro
-    networks:
-      - frontend_net
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-
-networks:
-  frontend_net:
-    driver: bridge
-  backend_net:
-    driver: bridge
-    internal: true
-
-volumes:
-  db_data:
-  wp_data:
-EOF
-```
-
-### 7. Apply Host Firewall Rules (UFW)
-Restrict incoming host traffic exclusively to SSH and Web service ports:
+### 2. Apply Strict Host Firewall Rules (UFW)
+Restrict host network exposure to SSH and the application port (`8080`):
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw allow 22/tcp
-sudo ufw allow 80/tcp
-sudo ufw allow 443/tcp
 sudo ufw allow 8080/tcp
 sudo ufw --force enable
+sudo ufw status verbose
 ```
 
-### 8. Build & Launch
+### 3. Run the All-in-One Container
+Launch the container with CPU/RAM resource limits, privilege restrictions, and persistent volumes:
 
 ```bash
-sudo docker compose up -d --build
-sudo docker compose logs -f wordpress
+sudo docker run -d \
+  --name lms_allinone \
+  --restart unless-stopped \
+  --cpus="2.0" \
+  --memory="2g" \
+  --security-opt="no-new-privileges:true" \
+  -p 8080:8080 \
+  -v lms_wp_data:/var/www/html \
+  -v lms_db_data:/var/lib/mysql \
+  -e WORDPRESS_DB_NAME="wordpress_lms" \
+  -e WORDPRESS_DB_USER="lms_user" \
+  -e WORDPRESS_DB_PASSWORD="StrongDBPass123!" \
+  -e WP_URL="http://localhost:8080" \
+  -e WP_TITLE="Online Learning Platform" \
+  -e WP_ADMIN_USER="lmsadmin" \
+  -e WP_ADMIN_PASSWORD="StrongAdminPass789!" \
+  -e WP_ADMIN_EMAIL="admin@example.com" \
+  wordpress-lms-allinone:1.0
 ```
 
-Wait ~15–20 seconds until `=== WORDPRESS & TUTOR LMS INSTALLATION COMPLETE ===` appears, then press `Ctrl + C`.
+### 4. Monitor Initialization & Login
+Watch the container logs until provisioning completes (approx. 15–20 seconds):
+
+```bash
+sudo docker logs -f lms_allinone
+```
+
+Wait for the line:
+```text
+=== ALL-IN-ONE WORDPRESS & TUTOR LMS READY ===
+```
+
+Then open **`http://localhost:8080/wp-admin/`** in your browser and sign in with:
+* **Username:** `lmsadmin`
+* **Password:** `StrongAdminPass789!`
 
 ---
 
-## Accessing the Application
+## Environment Variables
 
-* **WordPress Admin Dashboard:** `http://localhost:8080/wp-admin/`
-* **Default Username:** `lmsadmin`
-* **Default Password:** `ChangeStrongWPAdminPassword789!`
+| Variable | Default Value | Description |
+| :--- | :--- | :--- |
+| `WORDPRESS_DB_NAME` | `wordpress_lms` | Internal MariaDB database name |
+| `WORDPRESS_DB_USER` | `lms_user` | Internal MariaDB user (`@127.0.0.1`) |
+| `WORDPRESS_DB_PASSWORD` | `StrongDBPass123!` | Internal MariaDB password |
+| `WP_URL` | `http://localhost:8080` | WordPress site URL |
+| `WP_TITLE` | `Online Learning Platform` | WordPress site title |
+| `WP_ADMIN_USER` | `lmsadmin` | WordPress administrator username |
+| `WP_ADMIN_PASSWORD` | `StrongAdminPass789!` | WordPress administrator password |
+| `WP_ADMIN_EMAIL` | `admin@example.com` | WordPress administrator email |
 
 ---
 
-## Verification & Testing
+## Technical Verification & Test Results
 
-| Test Case                | Command                                                        | Expected Output                                                                  |
-| :----------------------- | :------------------------------------------------------------- | :------------------------------------------------------------------------------- |
-| **Container Health**     | `sudo docker compose ps`                                       | All 4 containers (`lms_db`, `lms_redis`, `lms_app`, `lms_nginx_waf`) report `Up` |
-| **Image Optimization**   | `sudo docker images custom-wordpress-lms:2.0-alpine`           | Virtual size `~528 MB` (`~127 MB` compressed)                                    |
-| **WAF XSS Protection**   | `curl -I "http://localhost:8080/?s=<script>alert(1)</script>"` | `HTTP/1.1 403 Forbidden`                                                         |
-| **XML-RPC Hardening**    | `curl -I "http://localhost:8080/xmlrpc.php"`                   | `HTTP/1.1 403 Forbidden`                                                         |
-| **Resource Utilization** | `sudo docker stats --no-stream`                                | Total RAM usage `~380–480 MB` (within `2.8 GB` ceiling)                          |
+### 1. Internal Process Orchestration (`supervisorctl`)
+All four internal services (`mariadb`, `redis`, `php-fpm`, and `nginx-waf`) verified in active `RUNNING` state:
+
+```text
+$ sudo docker exec lms_allinone supervisorctl status
+
+mariadb                          RUNNING   pid 79, uptime 0:00:49
+nginx-waf                        RUNNING   pid 82, uptime 0:00:49
+php-fpm                          RUNNING   pid 81, uptime 0:00:49
+redis                            RUNNING   pid 80, uptime 0:00:49
+```
+
+### 2. WAF Protection & Endpoint Hardening
+Simulated XSS injection and XML-RPC probing were successfully intercepted and blocked with **`HTTP/1.1 403 Forbidden`** alongside hardened security headers:
+
+```text
+$ curl -I "http://localhost:8080/?s=<script>alert(1)</script>"
+HTTP/1.1 403 Forbidden
+Server: nginx
+Date: Thu, 17 Dec 2026 11:01:50 GMT
+Content-Type: text/html
+Content-Length: 146
+Connection: keep-alive
+X-Frame-Options: SAMEORIGIN
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 1; mode=block
+
+$ curl -I "http://localhost:8080/xmlrpc.php"
+HTTP/1.1 403 Forbidden
+Server: nginx
+Date: Thu, 17 Dec 2026 11:01:57 GMT
+Content-Type: text/html
+Content-Length: 146
+Connection: keep-alive
+X-Frame-Options: SAMEORIGIN
+X-Content-Type-Options: nosniff
+X-XSS-Protection: 1; mode=block
+```
+
+### 3. Internal Network & Socket Isolation
+Verified via `netstat -tlpn` that MariaDB (`3306`) and Redis (`6379`) listen strictly on `127.0.0.1` loopback, preventing external exposure:
+
+```text
+$ sudo docker exec lms_allinone netstat -tlpn
+Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name    
+tcp        0      0 0.0.0.0:8080            0.0.0.0:*               LISTEN      82/nginx -g daemon 
+tcp        0      0 127.0.0.1:6379          0.0.0.0:*               LISTEN      80/redis-server 127
+tcp        0      0 0.0.0.0:9000            0.0.0.0:*               LISTEN      81/php-fpm.conf)
+tcp        0      0 127.0.0.1:3306          0.0.0.0:*               LISTEN      -
+```
+
+### 4. Runtime Resource Utilization
+Verified via `docker stats` that the entire 4-service stack consumes only **63.58 MiB** of RAM (`3.10%` of the `2 GiB` ceiling) and **0.20%** CPU at idle:
+
+```text
+\$ sudo docker stats --no-stream lms_allinone
+CONTAINER ID   NAME           CPU %     MEM USAGE / LIMIT   MEM %     NET I/O         BLOCK I/O       PIDS
+4bd1a5ee9be0   lms_allinone   0.20%     63.58MiB / 2GiB     3.10%     94kB / 2.04MB   885MB / 579MB   27
+```
+
+---
+
+## Operations & Maintenance
+
+* **Stop Container (Preserves Data):** `sudo docker stop lms_allinone`
+* **Start Container:** `sudo docker start lms_allinone`
+* **View ModSecurity WAF Audit Logs:** `sudo docker exec lms_allinone tail -f /var/log/modsecurity/audit.log`
+* **Run WP-CLI Commands:** `sudo docker exec --user www-data lms_allinone wp plugin list --path=/var/www/html`
+* **Complete Reset (Removes Container & Volumes):**
+  ```bash
+  sudo docker rm -f lms_allinone && sudo docker volume rm lms_wp_data lms_db_data
+  ```
